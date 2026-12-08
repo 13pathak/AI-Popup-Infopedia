@@ -1892,6 +1892,13 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
     return;
   }
 
+  // A page found no saved-word index (an update whose onInstalled run
+  // failed, or storage cleared by hand): build it now.
+  if (request.type === 'buildSavedWordIndex') {
+    refreshSavedWordIndex().then(() => sendResponse({ ok: true }));
+    return true;
+  }
+
   // --- Case 2.9: Open Options Page Tab (e.g. support-content) ---
   if (request.type === "openOptionsTab") {
     const targetTab = request.tab || 'support-content';
@@ -2293,9 +2300,61 @@ function ensureDueBadgeAlarm() {
   }
 }
 
+// --- Saved word marks: a compact word index for content scripts ---
+// The content script runs in every frame of every tab and marks saved words
+// on the page, so it must not read the whole history (definitions, review
+// logs) on each load. The worker keeps the distinct saved words in a small
+// sorted list under savedWordIndex. Only explained entries short enough to
+// be a term are listed; the content script applies the finer rules. The
+// list is rewritten only when the set of words changes, so a flashcard
+// rating, which rewrites history, does not make every tab scan again.
+const SAVED_WORD_INDEX_KEY = 'savedWordIndex';
+const SAVED_WORD_INDEX_MAX_CHARS = 80;
+let savedWordIndexQueue = Promise.resolve();
+
+function computeSavedWordIndex(history) {
+  const words = new Set();
+  for (const item of Array.isArray(history) ? history : []) {
+    if (!item || typeof item.word !== 'string' || typeof item.definition !== 'string' || !item.definition.trim()) continue;
+    const word = normalizeSavedWord(item.word);
+    if (word && word.length <= SAVED_WORD_INDEX_MAX_CHARS) words.add(word);
+  }
+  return [...words].sort();
+}
+
+// history: the new array when the caller has it (a storage change), or
+// undefined to read it from storage. Queued so writes land in order.
+function refreshSavedWordIndex(history) {
+  savedWordIndexQueue = savedWordIndexQueue.then(() => new Promise(resolve => {
+    const write = (words) => {
+      chrome.storage.local.get({ [SAVED_WORD_INDEX_KEY]: null }, (data) => {
+        if (chrome.runtime.lastError) return resolve();
+        const previous = data[SAVED_WORD_INDEX_KEY];
+        const same = previous && Array.isArray(previous.words) && previous.words.length === words.length &&
+          previous.words.every((word, i) => word === words[i]);
+        if (same) return resolve();
+        chrome.storage.local.set({ [SAVED_WORD_INDEX_KEY]: { version: 1, words } }, () => {
+          void chrome.runtime.lastError;
+          resolve();
+        });
+      });
+    };
+    if (history !== undefined) {
+      write(computeSavedWordIndex(history));
+      return;
+    }
+    chrome.storage.local.get({ history: [] }, (data) => {
+      if (chrome.runtime.lastError) return resolve();
+      write(computeSavedWordIndex(data.history));
+    });
+  }));
+  return savedWordIndexQueue;
+}
+
 chrome.storage.onChanged.addListener((changes, namespace) => {
   if (namespace === 'local' && changes.history) {
     scheduleDueBadgeRefresh();
+    refreshSavedWordIndex(changes.history.newValue || []);
   }
   if (namespace === 'sync' && changes.dueBadgeEnabled) {
     updateDueCardsBadge();
@@ -2323,6 +2382,7 @@ chrome.runtime.onStartup.addListener(() => {
   // sure the periodic refresh alarm exists) so the count is fresh.
   ensureDueBadgeAlarm();
   updateDueCardsBadge();
+  refreshSavedWordIndex();
 });
 
 // And on installed
@@ -2330,6 +2390,7 @@ chrome.runtime.onInstalled.addListener(() => {
   performAutoBackupCheck();
   ensureDueBadgeAlarm();
   updateDueCardsBadge();
+  refreshSavedWordIndex();
 });
 
 // Listen for changes in settings to update immediately
@@ -2555,6 +2616,7 @@ function triggerBackup(type = "Auto", customBackupInclude = null) {
         if (syncData.showUserQuestions !== undefined) backupData.showUserQuestions = syncData.showUserQuestions;
         if (syncData.enableFollowupSuggestions !== undefined) backupData.enableFollowupSuggestions = syncData.enableFollowupSuggestions;
         if (syncData.wordCursorInFullscreen !== undefined) backupData.wordCursorInFullscreen = syncData.wordCursorInFullscreen;
+        if (syncData.markSavedWordsOnPages !== undefined) backupData.markSavedWordsOnPages = syncData.markSavedWordsOnPages;
         if (syncData.followupChips !== undefined) backupData.followupChips = syncData.followupChips;
         if (syncData.backupReminderFrequency !== undefined) backupData.backupReminderFrequency = syncData.backupReminderFrequency;
         if (syncData.backupSubfolder !== undefined) backupData.backupSubfolder = syncData.backupSubfolder;
