@@ -55,3 +55,4 @@ The runner automatically:
 * **`check-pdf.js`**: Validator for PDF xref tables and offsets.
 * **`make-test-pdf.js`**: Generator for the minimal 3-page test PDF fixture (includes named destinations used by the deep-link tests).
 * **`test_highlight.pdf`**: Valid 3-page PDF fixture used by the viewer tests.
+* **`blank.html`**: Script-free page on the test server's origin. `e2e-viewstate.js` writes its stored records from this page, after closing the viewer, so a save the previous viewer still has scheduled can't overwrite them.

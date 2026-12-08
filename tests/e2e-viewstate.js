@@ -6,11 +6,16 @@
 // for "reopen the document later". Runs the real viewer code paths for
 // save (zoom buttons + scroll → debounced write), restore (zoom + exact
 // scroll ratio), legacy bare-number records, and corrupt-value handling.
+// Storage is only ever seeded from tests/blank.html, never from a live
+// viewer: see closeViewer() for why.
 // Run with the viewer served on http://127.0.0.1:8793 and headless browser
 // on port 9333:
 //   node tests/e2e-viewstate.js
 const CDP_PORT = 9333;
 const VIEWER_PATH = 'http://127.0.0.1:8793/pdf/web/custom-viewer.html';
+// Script-free page on the viewer's origin: same localStorage (so the stub
+// below is installed there too), but no viewer code running.
+const BLANK_PATH = 'http://127.0.0.1:8793/tests/blank.html';
 const DEFAULT_FILE = '/tests/test_highlight.pdf';
 const LASTPAGE_KEY = 'pdf_lastpage_' + DEFAULT_FILE;
 
@@ -82,11 +87,24 @@ async function openViewer() {
     await sleep(1200);
 }
 
+// "Close the document": navigate away from the viewer so nothing it has
+// scheduled can still write. Needed before every storage seed. A resume
+// to a page with no stored scrollRatio (legacy and partial records) is
+// followed by the upgrade save about 1.3s after the build (300ms resume
+// delay + 1s debounce), within a few ms either side of the end of
+// openViewer's settle wait. A seed written from the still-open viewer
+// could be replaced by that save, so the next open tested the previous
+// session's record instead of the one written for it.
+async function closeViewer() {
+    await navigateTo(BLANK_PATH);
+}
+
 function readStoredLastPage() {
     return evalPage(`window.__stubStorage.read()[${JSON.stringify(LASTPAGE_KEY)}]`);
 }
 
-function writeStoredLastPage(value) {
+async function writeStoredLastPage(value) {
+    await closeViewer();
     return evalPage(`(() => {
         const all = window.__stubStorage.read();
         all[${JSON.stringify(LASTPAGE_KEY)}] = ${JSON.stringify(value)};
@@ -186,7 +204,7 @@ async function main() {
     await send('Page.enable');
     await send('Runtime.enable');
     await send('Page.addScriptToEvaluateOnNewDocument', { source: STORAGE_STUB });
-    await navigateTo(VIEWER_PATH + '?file=' + encodeURIComponent(DEFAULT_FILE));
+    await closeViewer(); // clear storage with no viewer open (see closeViewer)
     await evalPage(`try { localStorage.removeItem('viewstate-e2e-store'); } catch (e) {}`);
     const vh = await evalPage('window.innerHeight');
     if (!vh || vh < 200) {
@@ -238,6 +256,7 @@ async function main() {
     // chrome.storage API, firing this tab's real onChanged listener with a
     // pending-write-free queue — exactly how a genuine cross-tab write
     // arrives. ----
+    await closeViewer();
     await evalPage(`(() => {
         const all = window.__stubStorage.read();
         delete all[${JSON.stringify(LASTPAGE_KEY)}];
