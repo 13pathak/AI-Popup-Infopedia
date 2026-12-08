@@ -37,10 +37,13 @@ If you save a lookup, the Extension stores: the word or question, the AI answer,
 ### 1.8 PDF Viewing, Highlights, and Annotations (optional)
 To provide its built-in PDF reader, the Extension checks navigation and response headers to detect when a page is a PDF, and opens the file in its own viewer. The URLs of PDFs you open are processed transiently for this purpose. Your highlights, notes, bookmarks, and last-read page are saved **locally on your device, per document**. Apart from this PDF-detection, the Extension does **not** monitor, log, or transmit your browsing history.
 
-### 1.9 Credentials You Enter
+### 1.9 Saved Words on Pages (optional)
+If you turn on "Saved Words on Pages" (it is off by default), the Extension compares the text of the pages you visit with your saved words and underlines the matches. The comparison happens on your device and nothing is sent anywhere for it; the page's text is not modified. The underlines are drawn through the page's own highlight registry, so scripts on that page can read which of your saved words appear on it. Turn the setting off to stop this.
+
+### 1.10 Credentials You Enter
 API keys you enter (for AI providers, Tavily, speech-to-text) are stored in your browser's extension storage (see Section 2) and are sent **only** in the Authorization headers of requests to the corresponding provider, from your browser. They are never sent to the developer.
 
-### 1.10 What We Do NOT Collect
+### 1.11 What We Do NOT Collect
 * We do not collect, transmit, or store your name, email address, or other personal identifiers.
 * We do not operate servers, so we cannot see your selected text, conversations, API keys, PDFs, or saved items.
 * We do not use analytics, telemetry, cookies, fingerprinting, or advertising identifiers, and we do not sell, rent, or trade any data — we have none to sell.

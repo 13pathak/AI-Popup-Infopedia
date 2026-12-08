@@ -204,6 +204,11 @@ async function run() {
   const meaningsCode = await new Promise(res => meaningsProc.on('exit', code => res(code ?? 0)));
   if (meaningsCode !== 0) throw new Error('Saved-meaning recognition tests failed.');
 
+  console.log('Testing the saved-word index for page marks...');
+  const wordIndexProc = spawn(process.execPath, [path.join(__dirname, 'test-saved-word-index.js')], { stdio: 'inherit' });
+  const wordIndexCode = await new Promise(res => wordIndexProc.on('exit', code => res(code ?? 0)));
+  if (wordIndexCode !== 0) throw new Error('Saved-word index tests failed.');
+
   console.log('Testing embedded PDF annotation recovery and safe round-trips...');
   const recoveryProc = spawn(process.execPath, [path.join(__dirname, 'test-pdf-annotation-recovery.js')], {
     stdio: 'inherit'
@@ -363,6 +368,11 @@ async function run() {
     const wordCursorProc = spawn(process.execPath, [path.join(__dirname, 'e2e-word-cursor.js')], { stdio: 'inherit' });
     const wordCursorCode = await new Promise(res => wordCursorProc.on('exit', code => res(code ?? 0)));
     if (wordCursorCode !== 0) exitCode = wordCursorCode;
+
+    console.log('Testing marks on saved words and their hover card...');
+    const savedMarksProc = spawn(process.execPath, [path.join(__dirname, 'e2e-saved-word-marks.js')], { stdio: 'inherit' });
+    const savedMarksCode = await new Promise(res => savedMarksProc.on('exit', code => res(code ?? 0)));
+    if (savedMarksCode !== 0) exitCode = savedMarksCode;
   } catch (err) {
     console.error('Test runner failed:', err.message);
     exitCode = 1;

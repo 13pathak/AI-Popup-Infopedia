@@ -2031,6 +2031,20 @@
             </label>
         </div>
 
+        <div class="settings-section">
+            <h3 class="section-title">Saved Words on Pages</h3>
+            <label style="display: flex; align-items: flex-start; gap: 10px; cursor: pointer;">
+                <input type="checkbox" id="mark-saved-words" style="margin-top: 4px;">
+                <span><strong>Underline words you have saved wherever they appear on a page</strong><br>
+                    <small>Words and phrases (up to 6 words) from your lists get a dotted underline. Hover over one
+                        to see its saved meaning, with no request to the model; Explain again asks the model as
+                        usual. Text in fields, editors and code blocks is left alone, and the page's text is not
+                        changed. Marks do not appear in the PDF viewer or inside some sites' custom components
+                        (shadow DOM). Note: a page's own scripts can see which words are underlined, and so which
+                        of your saved words appear on it.</small></span>
+            </label>
+        </div>
+
         <div id="followup-settings-container" class="settings-section">
             <h3 class="section-title">Follow-up Settings</h3>
             <label for="followup-custom-message">Custom Follow-up Message</label>

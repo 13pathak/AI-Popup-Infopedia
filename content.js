@@ -5,7 +5,7 @@ let baseZIndex = 2100000000;
 // Build marker: the DevTools console of any page shows which content.js
 // build the tab is running — tabs opened before an extension reload keep the
 // previous script until the page is refreshed.
-console.log('[AI Popup] content script build 2026-11-20.1');
+console.log('[AI Popup] content script build 2026-12-08.1');
 
 // --- Theme Cache & Management ---
 let currentUiTheme = 'dark';
@@ -3644,6 +3644,914 @@ document.addEventListener('pause', scheduleWordCursorRecheck, true);
 window.addEventListener('keydown', handleWordCursorKeydown, true);
 window.addEventListener('keyup', swallowWordCursorKeyEcho, true);
 window.addEventListener('keypress', swallowWordCursorKeyEcho, true);
+
+// --- Saved words on pages ---
+// Words and phrases already in the user's lists get a dotted underline
+// wherever they appear, and hovering one shows the saved meaning with no
+// request to the model. The marks are CSS custom highlights (StaticRanges
+// painted through ::highlight()), so the page's DOM is never changed and
+// frameworks, copying and selecting behave as before. The worker keeps a
+// compact index of the saved words (savedWordIndex); the history itself is
+// read only when a card is about to show. A phrase is matched within one
+// text node, so "Silicon <b>Valley</b>" is not marked.
+const SAVED_MARK_HIGHLIGHT = 'ai-infopedia-saved-word';
+const SAVED_MARK_MAX_TERM_WORDS = 6;
+const SAVED_MARK_MAX_TERM_CHARS = 80;
+const SAVED_MARK_MAX_RANGES = 2000;     // marks in one document
+const SAVED_MARK_MAX_NODES = 50000;     // text nodes looked at per scan
+const SAVED_MARK_MAX_NODE_CHARS = 50000;
+const SAVED_MARK_SLICE_MS = 8;
+const SAVED_MARK_MUTATION_DELAY_MS = 500;
+const SAVED_MARK_SHOW_DELAY_MS = 300;
+const SAVED_MARK_HIDE_DELAY_MS = 300;
+const SAVED_MARK_CARD_MEANINGS = 2;
+const SAVED_MARK_CARD_DEFINITION_CHARS = 600;
+// Fields, editors, code, and text that is not drawn as page text.
+const SAVED_MARK_SKIP_TAGS = new Set(['HEAD', 'TITLE', 'SCRIPT', 'STYLE', 'NOSCRIPT', 'TEMPLATE', 'TEXTAREA', 'INPUT',
+  'SELECT', 'OPTION', 'BUTTON', 'IFRAME', 'OBJECT', 'EMBED', 'CANVAS', 'VIDEO', 'AUDIO', 'CODE', 'PRE', 'KBD', 'SAMP',
+  'svg', 'math', 'SVG', 'MATH']);
+// Scripts written without spaces between words: a term in them needs no
+// word boundary.
+const SAVED_MARK_NO_SPACE_RE = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Thai}\p{Script=Lao}\p{Script=Khmer}\p{Script=Myanmar}]/u;
+const SAVED_MARK_WORD_RE = /[\p{L}\p{N}\p{M}]/u;
+const SAVED_MARK_COMBINING_RE = /\p{M}/u;
+const SAVED_MARK_SPACE_RE = /\s/u;
+
+const savedMarks = {
+  setting: false,
+  words: null,          // the worker's index; null until read
+  indexLoading: false,
+  indexVersion: 0,
+  indexRequested: false,
+  terms: [],            // eligible term keys, sorted
+  trie: null,
+  running: false,
+  highlight: null,
+  style: null,
+  observer: null,
+  hits: new Map(),      // text node -> [{ start, end, key, range }]
+  count: 0,
+  roots: [],            // nodes waiting to be scanned
+  walker: null,
+  scanTimer: 0,
+  scannedNodes: 0,
+  dirty: new Set(),     // nodes added or changed since the last flush
+  prune: false,         // nodes were removed since the last flush
+  mutationTimer: 0,
+  flushOnVisible: false,
+  details: null,        // Promise of Map: term key -> saved entries
+  pointer: null,
+  pointerFrame: 0,
+  pending: null,        // { node, hit, range } the pointer rests on
+  showTimer: 0,
+  showToken: 0,
+  hideTimer: 0,
+  card: null            // { host, node, hit }
+};
+const savedMarkClassCache = new Map();
+
+// 0: not part of a word; 1: part of a word; 2: a letter of a script
+// written without spaces (never needs a boundary).
+function savedMarkCharClass(cp) {
+  if (cp < 128) return (cp >= 48 && cp <= 57) || (cp >= 97 && cp <= 122) || (cp >= 65 && cp <= 90) ? 1 : 0;
+  let cls = savedMarkClassCache.get(cp);
+  if (cls === undefined) {
+    const ch = String.fromCodePoint(cp);
+    cls = SAVED_MARK_NO_SPACE_RE.test(ch) ? 2 : SAVED_MARK_WORD_RE.test(ch) ? 1 : 0;
+    if (savedMarkClassCache.size < 10000) savedMarkClassCache.set(cp, cls);
+  }
+  return cls;
+}
+
+function savedMarkCodePointBefore(text, index) {
+  const unit = text.charCodeAt(index - 1);
+  if (unit >= 0xdc00 && unit <= 0xdfff && index >= 2) {
+    const high = text.charCodeAt(index - 2);
+    if (high >= 0xd800 && high <= 0xdbff) return text.codePointAt(index - 2);
+  }
+  return unit;
+}
+
+// Lowercased NFKC text with each run of whitespace turned into one space
+// (none at the start), and map: for each code unit of the result, the
+// offset in the original text it came from, plus the original length at the
+// end. A character and the combining marks after it are normalized
+// together, so "e" + U+0301 matches "é". NFKC and lowercasing can change
+// the length ("ﬁ" -> "fi"); the map keeps offsets in the original text.
+// Saved Word Recognition compares words the same way (normalizeSavedWord).
+function savedMarkNormalize(text) {
+  let out = '';
+  const map = [];
+  let space = false;
+  let i = 0;
+  const n = text.length;
+  while (i < n) {
+    const code = text.charCodeAt(i);
+    if (code < 128) {
+      if (code === 32 || (code >= 9 && code <= 13)) {
+        if (!space && out.length) {
+          out += ' ';
+          map.push(i);
+        }
+        space = true;
+        i++;
+        continue;
+      }
+      // Combining marks start at U+0300.
+      if (i + 1 >= n || text.charCodeAt(i + 1) < 0x300) {
+        out += code >= 65 && code <= 90 ? String.fromCharCode(code + 32) : text[i];
+        map.push(i);
+        space = false;
+        i++;
+        continue;
+      }
+    }
+    const cp = text.codePointAt(i);
+    let j = i + (cp > 0xffff ? 2 : 1);
+    if (SAVED_MARK_SPACE_RE.test(text.slice(i, j))) {
+      if (!space && out.length) {
+        out += ' ';
+        map.push(i);
+      }
+      space = true;
+      i = j;
+      continue;
+    }
+    while (j < n) {
+      const next = text.codePointAt(j);
+      if (next < 0x300 || !SAVED_MARK_COMBINING_RE.test(String.fromCodePoint(next))) break;
+      j += next > 0xffff ? 2 : 1;
+    }
+    const piece = text.slice(i, j).normalize('NFKC').toLowerCase();
+    for (let k = 0; k < piece.length; k++) map.push(i);
+    out += piece;
+    space = false;
+    i = j;
+  }
+  map.push(n);
+  return { text: out, map };
+}
+
+// The original offset where a match ending at normalized index `end` stops.
+// When the match ends inside the expansion of one character, the whole
+// character is included.
+function savedMarkOriginalEnd(map, end) {
+  let k = end;
+  while (k < map.length - 1 && map[k] === map[end - 1]) k++;
+  return map[k];
+}
+
+// The normalized form a saved word is matched by, or '' when it should not
+// be marked: follow-up turns (saved as "word: question"), whole questions
+// and clips longer than a phrase, and lone letters or digits.
+function savedMarkTermKey(word) {
+  if (typeof word !== 'string') return '';
+  const key = savedMarkNormalize(word).text.trim();
+  if (!key || key.length > SAVED_MARK_MAX_TERM_CHARS) return '';
+  if (key.includes(': ') || key.split(' ').length > SAVED_MARK_MAX_TERM_WORDS) return '';
+  let letters = 0;
+  let noSpaceScript = false;
+  let length = 0;
+  for (const ch of key) {
+    const cls = savedMarkCharClass(ch.codePointAt(0));
+    if (cls) letters++;
+    if (cls === 2) noSpaceScript = true;
+    length++;
+  }
+  // "C++" is a term; a lone "a" or "I" would mark half the page.
+  if (!letters || (length < 2 && !noSpaceScript)) return '';
+  return key;
+}
+
+// A character trie of the term keys (Maps keyed by UTF-16 code unit); the
+// node where a key ends carries it as `term`.
+function savedMarkBuildTrie(keys) {
+  if (!keys.length) return null;
+  const root = new Map();
+  for (const key of keys) {
+    let node = root;
+    for (let i = 0; i < key.length; i++) {
+      const unit = key.charCodeAt(i);
+      let next = node.get(unit);
+      if (!next) {
+        next = new Map();
+        node.set(unit, next);
+      }
+      node = next;
+    }
+    node.term = key;
+  }
+  return root;
+}
+
+// Matches in one text, as [{ start, end, key }] in original offsets: the
+// longest term at the leftmost position, no overlaps, each starting and
+// ending at a word boundary (so "cell" is not marked inside "cellular").
+function savedMarkFindMatches(text, trie) {
+  const matches = [];
+  if (!trie || !text) return matches;
+  const { text: norm, map } = savedMarkNormalize(text);
+  const len = norm.length;
+  let prevClass = 0;
+  let i = 0;
+  while (i < len) {
+    const cp = norm.codePointAt(i);
+    const cls = savedMarkCharClass(cp);
+    let matchEnd = -1;
+    let matchKey = null;
+    if (!(prevClass === 1 && cls === 1)) {
+      let node = trie;
+      let j = i;
+      while (j < len) {
+        node = node.get(norm.charCodeAt(j));
+        if (!node) break;
+        j++;
+        if (node.term === undefined) continue;
+        const joined = j < len && savedMarkCharClass(savedMarkCodePointBefore(norm, j)) === 1 &&
+          savedMarkCharClass(norm.codePointAt(j)) === 1;
+        if (!joined) {
+          matchEnd = j;
+          matchKey = node.term;
+        }
+      }
+    }
+    if (matchEnd > i) {
+      const start = map[i];
+      const end = savedMarkOriginalEnd(map, matchEnd);
+      if (end > start) matches.push({ start, end, key: matchKey });
+      prevClass = savedMarkCharClass(savedMarkCodePointBefore(norm, matchEnd));
+      i = matchEnd;
+    } else {
+      prevClass = cls;
+      i += cp > 0xffff ? 2 : 1;
+    }
+  }
+  return matches;
+}
+
+function savedMarksSupported() {
+  return typeof CSS !== 'undefined' && !!CSS.highlights && typeof Highlight === 'function' && typeof StaticRange === 'function';
+}
+
+function savedMarksFrameAllowed() {
+  if (!document.body || document.body.tagName !== 'BODY' || document.designMode === 'on') return false;
+  // The PDF viewer draws its own text layer; Google's editors draw on a canvas.
+  if (window.location.pathname.includes('custom-viewer.html')) return false;
+  if (isGoogleEditorEventFrame() || getGoogleEditorEventFrame()) return false;
+  // Small frames are ads and widgets, not reading.
+  if (window !== window.top && (window.innerWidth < 200 || window.innerHeight < 60)) return false;
+  return true;
+}
+
+function savedMarksSkipElement(el) {
+  if (SAVED_MARK_SKIP_TAGS.has(el.tagName)) return true;
+  if (el.hidden || el.hasAttribute('inert') || el.hasAttribute('data-ai-saved-word-card')) return true;
+  const editable = el.getAttribute('contenteditable');
+  return editable !== null && editable.toLowerCase() !== 'false';
+}
+
+function savedMarksInSkipped(node) {
+  for (let el = node.nodeType === Node.ELEMENT_NODE ? node : node.parentElement; el; el = el.parentElement) {
+    if (savedMarksSkipElement(el)) return true;
+  }
+  return false;
+}
+
+function savedMarksAcceptNode(node) {
+  if (node.nodeType === Node.TEXT_NODE) return NodeFilter.FILTER_ACCEPT;
+  return savedMarksSkipElement(node) ? NodeFilter.FILTER_REJECT : NodeFilter.FILTER_SKIP;
+}
+
+// Turns the marks on or off to match the setting, the index and the page.
+function savedMarksSync() {
+  if (!savedMarks.setting || !savedMarksSupported() || !savedMarksFrameAllowed()) {
+    savedMarksStop();
+    return;
+  }
+  if (savedMarks.words === null) {
+    savedMarksLoadIndex();
+    return;
+  }
+  if (!savedMarks.trie) {
+    savedMarksStop();
+    return;
+  }
+  // A tab in the background starts when it is first shown.
+  if (savedMarks.running || document.visibilityState === 'hidden') return;
+  savedMarksStart();
+}
+
+function savedMarksLoadIndex() {
+  if (savedMarks.indexLoading) return;
+  savedMarks.indexLoading = true;
+  const version = savedMarks.indexVersion;
+  try {
+    chrome.storage.local.get({ savedWordIndex: null }, (data) => {
+      savedMarks.indexLoading = false;
+      if (chrome.runtime.lastError || version !== savedMarks.indexVersion) return;
+      const index = data && data.savedWordIndex;
+      if (!index && !savedMarks.indexRequested && window === window.top) {
+        savedMarks.indexRequested = true;
+        try {
+          chrome.runtime.sendMessage({ type: 'buildSavedWordIndex' }, () => { void chrome.runtime.lastError; });
+        } catch (e) {
+          // The extension was reloaded; this old script can no longer reach it.
+        }
+      }
+      savedMarksApplyIndex(index);
+    });
+  } catch (e) {
+    savedMarks.indexLoading = false;
+  }
+}
+
+function savedMarksApplyIndex(index) {
+  savedMarks.words = index && Array.isArray(index.words) ? index.words : [];
+  const terms = [...new Set(savedMarks.words.map(savedMarkTermKey).filter(Boolean))].sort();
+  const same = terms.length === savedMarks.terms.length && terms.every((term, i) => term === savedMarks.terms[i]);
+  if (!same) {
+    savedMarks.terms = terms;
+    savedMarks.trie = savedMarkBuildTrie(terms);
+    savedMarksStop(); // started again below with the new words
+  }
+  savedMarksSync();
+}
+
+function savedMarksStart() {
+  savedMarks.running = true;
+  savedMarks.highlight = new Highlight();
+  savedMarksEnsureRegistered();
+  savedMarks.observer = new MutationObserver(savedMarksOnMutations);
+  savedMarks.observer.observe(document.documentElement, {
+    childList: true, subtree: true, characterData: true,
+    attributes: true, attributeFilter: ['hidden', 'inert', 'contenteditable']
+  });
+  savedMarks.roots = [document.body];
+  savedMarks.walker = null;
+  savedMarks.scannedNodes = 0;
+  savedMarksScheduleScan();
+}
+
+function savedMarksStop() {
+  savedMarksHideCard();
+  savedMarksCancelShow();
+  if (!savedMarks.running) return;
+  savedMarks.running = false;
+  savedMarksCancelScan();
+  clearTimeout(savedMarks.mutationTimer);
+  savedMarks.mutationTimer = 0;
+  if (savedMarks.observer) savedMarks.observer.disconnect();
+  savedMarks.observer = null;
+  if (CSS.highlights.get(SAVED_MARK_HIGHLIGHT) === savedMarks.highlight) CSS.highlights.delete(SAVED_MARK_HIGHLIGHT);
+  savedMarks.highlight = null;
+  if (savedMarks.style) savedMarks.style.remove();
+  savedMarks.style = null;
+  savedMarks.hits.clear();
+  savedMarks.count = 0;
+  savedMarks.roots = [];
+  savedMarks.walker = null;
+  savedMarks.dirty.clear();
+  savedMarks.prune = false;
+  savedMarks.flushOnVisible = false;
+}
+
+// The highlight registry belongs to the page: only our own name is set or
+// deleted, and it is set again if the page cleared the registry.
+function savedMarksEnsureRegistered() {
+  if (!savedMarks.running) return;
+  if (!savedMarks.style || !savedMarks.style.isConnected) {
+    const style = document.createElement('style');
+    style.setAttribute('data-ai-saved-word-marks', '');
+    // The underline takes the text's own colour, so it reads on light and
+    // dark pages alike.
+    style.textContent = `::highlight(${SAVED_MARK_HIGHLIGHT}) { text-decoration-line: underline; text-decoration-style: dotted; text-decoration-thickness: max(1px, 0.1em); }
+@media print { ::highlight(${SAVED_MARK_HIGHLIGHT}) { text-decoration-line: none; } }`;
+    (document.head || document.documentElement).appendChild(style);
+    savedMarks.style = style;
+  }
+  if (CSS.highlights.get(SAVED_MARK_HIGHLIGHT) !== savedMarks.highlight) {
+    CSS.highlights.set(SAVED_MARK_HIGHLIGHT, savedMarks.highlight);
+  }
+}
+
+function savedMarksScheduleScan() {
+  if (savedMarks.scanTimer || !savedMarks.running) return;
+  savedMarks.scanTimer = typeof requestIdleCallback === 'function'
+    ? requestIdleCallback(savedMarksScanSlice, { timeout: 500 })
+    : setTimeout(savedMarksScanSlice, 0);
+}
+
+function savedMarksCancelScan() {
+  if (!savedMarks.scanTimer) return;
+  if (typeof cancelIdleCallback === 'function') cancelIdleCallback(savedMarks.scanTimer);
+  else clearTimeout(savedMarks.scanTimer);
+  savedMarks.scanTimer = 0;
+}
+
+// Scans the waiting roots in short slices so a long page never blocks
+// typing or scrolling.
+function savedMarksScanSlice() {
+  savedMarks.scanTimer = 0;
+  if (!savedMarks.running) return;
+  savedMarksEnsureRegistered();
+  const deadline = performance.now() + SAVED_MARK_SLICE_MS;
+  for (let steps = 1; ; steps++) {
+    if (savedMarks.count >= SAVED_MARK_MAX_RANGES || savedMarks.scannedNodes >= SAVED_MARK_MAX_NODES) {
+      savedMarks.roots = [];
+      savedMarks.walker = null;
+      return;
+    }
+    if (steps % 32 === 0 && performance.now() > deadline) {
+      savedMarksScheduleScan();
+      return;
+    }
+    if (!savedMarks.walker) {
+      const root = savedMarks.roots.shift();
+      if (!root) return;
+      if (!root.isConnected) continue;
+      if (savedMarksInSkipped(root)) {
+        savedMarksDropHitsWithin(root); // it was hidden or made editable
+        continue;
+      }
+      if (root.nodeType === Node.TEXT_NODE) {
+        savedMarksScanText(root);
+        continue;
+      }
+      savedMarks.walker = document.createTreeWalker(root, NodeFilter.SHOW_ELEMENT | NodeFilter.SHOW_TEXT, { acceptNode: savedMarksAcceptNode });
+    }
+    const node = savedMarks.walker.nextNode();
+    if (node) savedMarksScanText(node);
+    else savedMarks.walker = null;
+  }
+}
+
+function savedMarksScanText(node) {
+  savedMarks.scannedNodes++;
+  savedMarksDropHits(node);
+  const text = node.data;
+  if (text.length > SAVED_MARK_MAX_NODE_CHARS || !/\S/.test(text)) return;
+  const hits = [];
+  for (const match of savedMarkFindMatches(text, savedMarks.trie)) {
+    if (savedMarks.count >= SAVED_MARK_MAX_RANGES) break;
+    const range = new StaticRange({ startContainer: node, startOffset: match.start, endContainer: node, endOffset: match.end });
+    savedMarks.highlight.add(range);
+    savedMarks.count++;
+    hits.push({ start: match.start, end: match.end, key: match.key, range });
+  }
+  if (hits.length) savedMarks.hits.set(node, hits);
+}
+
+function savedMarksDropHits(node) {
+  const hits = savedMarks.hits.get(node);
+  if (!hits) return;
+  for (const hit of hits) savedMarks.highlight.delete(hit.range);
+  savedMarks.count -= hits.length;
+  savedMarks.hits.delete(node);
+}
+
+function savedMarksDropHitsWithin(root) {
+  for (const node of [...savedMarks.hits.keys()]) {
+    if (root === node || root.contains(node)) savedMarksDropHits(node);
+  }
+}
+
+// StaticRanges do not follow DOM changes, so changed text is scanned again
+// and marks on removed text are dropped, at most every half second.
+function savedMarksOnMutations(records) {
+  if (!savedMarks.running) return;
+  for (const record of records) {
+    // Changed text, or an element shown, hidden or made editable.
+    if (record.type === 'characterData' || record.type === 'attributes') {
+      savedMarks.dirty.add(record.target);
+      continue;
+    }
+    if (record.removedNodes.length) savedMarks.prune = true;
+    for (const node of record.addedNodes) {
+      if (node.nodeType === Node.TEXT_NODE) {
+        savedMarks.dirty.add(node);
+      } else if (node.nodeType === Node.ELEMENT_NODE) {
+        // Children of <html> other than <body> are the extension's own
+        // popups and styles, or the page's <head>.
+        if (record.target === document.documentElement && node !== document.body) continue;
+        savedMarks.dirty.add(node);
+      }
+    }
+  }
+  if ((savedMarks.dirty.size || savedMarks.prune) && !savedMarks.mutationTimer) {
+    savedMarks.mutationTimer = setTimeout(savedMarksFlushMutations, SAVED_MARK_MUTATION_DELAY_MS);
+  }
+}
+
+function savedMarksFlushMutations() {
+  savedMarks.mutationTimer = 0;
+  if (!savedMarks.running) return;
+  if (document.visibilityState === 'hidden') {
+    savedMarks.flushOnVisible = true;
+    return;
+  }
+  if (savedMarks.prune) {
+    savedMarks.prune = false;
+    for (const node of [...savedMarks.hits.keys()]) {
+      if (!node.isConnected) savedMarksDropHits(node);
+    }
+  }
+  const dirty = savedMarks.dirty;
+  savedMarks.dirty = new Set();
+  // A fresh batch gets its own node budget.
+  if (!savedMarks.walker && !savedMarks.roots.length) savedMarks.scannedNodes = 0;
+  for (const node of dirty) {
+    // Text inside an added element is scanned with that element.
+    if (node.nodeType === Node.TEXT_NODE && dirty.has(node.parentElement)) continue;
+    savedMarks.roots.push(node);
+  }
+  savedMarksEnsureRegistered();
+  savedMarksScheduleScan();
+}
+
+// --- Saved words on pages: hover card ---
+// The mark under the pointer: the caret position at that point picks the
+// text node and offset, and the mark's own boxes must contain the point,
+// since the caret snaps to the nearest character (past the end of a line,
+// for instance).
+function savedMarksHitAt(x, y) {
+  let node = null;
+  let offset = 0;
+  try {
+    if (typeof document.caretPositionFromPoint === 'function') {
+      const position = document.caretPositionFromPoint(x, y);
+      if (position) {
+        node = position.offsetNode;
+        offset = position.offset;
+      }
+    } else if (typeof document.caretRangeFromPoint === 'function') {
+      const caret = document.caretRangeFromPoint(x, y);
+      if (caret) {
+        node = caret.startContainer;
+        offset = caret.startOffset;
+      }
+    }
+  } catch (e) {
+    return null;
+  }
+  const hits = node && savedMarks.hits.get(node);
+  if (!hits) return null;
+  for (const hit of hits) {
+    if (offset < hit.start || offset > hit.end || hit.end > node.length) continue;
+    const range = document.createRange();
+    range.setStart(node, hit.start);
+    range.setEnd(node, hit.end);
+    for (const rect of range.getClientRects()) {
+      if (x >= rect.left && x <= rect.right && y >= rect.top && y <= rect.bottom) return { node, hit, range };
+    }
+  }
+  return null;
+}
+
+function savedMarksOnPointerMove(event) {
+  if (!savedMarks.running || event.pointerType === 'touch' || (!savedMarks.count && !savedMarks.card)) return;
+  savedMarks.pointer = {
+    x: event.clientX,
+    y: event.clientY,
+    buttons: event.buttons,
+    overCard: !!savedMarks.card && event.composedPath().includes(savedMarks.card.host)
+  };
+  if (!savedMarks.pointerFrame) savedMarks.pointerFrame = requestAnimationFrame(savedMarksCheckPointer);
+}
+
+function savedMarksCheckPointer() {
+  savedMarks.pointerFrame = 0;
+  const pointer = savedMarks.pointer;
+  if (!pointer || !savedMarks.running) return;
+  if (pointer.overCard) {
+    savedMarksCancelHide();
+    savedMarksCancelShow();
+    return;
+  }
+  // Nothing shows while a button is down (selecting text, dragging).
+  const found = pointer.buttons ? null : savedMarksHitAt(pointer.x, pointer.y);
+  if (found && savedMarks.card && savedMarks.card.hit === found.hit) {
+    savedMarksCancelHide();
+    savedMarksCancelShow();
+    return;
+  }
+  if (found) {
+    if (!savedMarks.pending || savedMarks.pending.hit !== found.hit) {
+      savedMarksCancelShow();
+      savedMarks.pending = found;
+      savedMarks.showTimer = setTimeout(() => savedMarksShowCard(found), SAVED_MARK_SHOW_DELAY_MS);
+    }
+    return;
+  }
+  savedMarksCancelShow();
+  savedMarksScheduleHide();
+}
+
+function savedMarksCancelShow() {
+  clearTimeout(savedMarks.showTimer);
+  savedMarks.showTimer = 0;
+  savedMarks.pending = null;
+}
+
+function savedMarksScheduleHide() {
+  if (savedMarks.card && !savedMarks.hideTimer) {
+    savedMarks.hideTimer = setTimeout(savedMarksHideCard, SAVED_MARK_HIDE_DELAY_MS);
+  }
+}
+
+function savedMarksCancelHide() {
+  clearTimeout(savedMarks.hideTimer);
+  savedMarks.hideTimer = 0;
+}
+
+function savedMarksHideCard() {
+  savedMarksCancelHide();
+  if (!savedMarks.card) return;
+  savedMarks.card.host.remove();
+  savedMarks.card = null;
+}
+
+// Saved entries by term key, read from the history once and kept until it
+// changes. Unexplained clips have no meaning to show.
+function savedMarksDetails() {
+  if (!savedMarks.details) {
+    savedMarks.details = new Promise(resolve => {
+      const byKey = new Map();
+      try {
+        chrome.storage.local.get({ history: [], wordLists: [] }, (data) => {
+          if (chrome.runtime.lastError || !data) {
+            savedMarks.details = null;
+            resolve(byKey);
+            return;
+          }
+          const lists = new Map((Array.isArray(data.wordLists) ? data.wordLists : [])
+            .filter(list => list && list.id).map(list => [list.id, list.name]));
+          for (const item of Array.isArray(data.history) ? data.history : []) {
+            if (!item || typeof item.word !== 'string' || typeof item.definition !== 'string' || !item.definition.trim()) continue;
+            const key = savedMarkTermKey(normalizeSavedWord(item.word));
+            if (!key) continue;
+            if (!byKey.has(key)) byKey.set(key, []);
+            byKey.get(key).push({ word: item.word.trim(), definition: item.definition, listName: lists.get(item.listId) || 'Unlisted', timestamp: item.timestamp });
+          }
+          resolve(byKey);
+        });
+      } catch (e) {
+        savedMarks.details = null;
+        resolve(byKey);
+      }
+    });
+  }
+  return savedMarks.details;
+}
+
+// Stored definitions are Markdown written by a model: show plain text.
+function savedMarkPlainText(definition) {
+  const text = String(definition)
+    .replace(/\[([^\]]*)\]\([^)]*\)/g, '$1')
+    .replace(/\*\*|__|`/g, '')
+    .replace(/^[ \t]{0,3}#{1,6}[ \t]+/gm, '')
+    .replace(/\n{3,}/g, '\n\n')
+    .trim();
+  return text.length > SAVED_MARK_CARD_DEFINITION_CHARS
+    ? text.slice(0, SAVED_MARK_CARD_DEFINITION_CHARS).trimEnd() + '…'
+    : text;
+}
+
+// Selected text is about to be looked up (Ask AI, the word cursor): no card
+// over a mark the selection overlaps. Other marks nearby still show one.
+function savedMarksSelectionOverlaps(range) {
+  const selection = window.getSelection();
+  if (!selection || selection.isCollapsed || !selection.rangeCount) return false;
+  try {
+    const selected = selection.getRangeAt(0);
+    // The selection starts before the mark ends (END_TO_START compares the
+    // selection's start with the mark's end) and ends after it starts.
+    return selected.compareBoundaryPoints(Range.END_TO_START, range) < 0 &&
+      selected.compareBoundaryPoints(Range.START_TO_END, range) > 0;
+  } catch (e) {
+    return false;
+  }
+}
+
+function savedMarksShowCard(found) {
+  savedMarks.showTimer = 0;
+  if (savedMarks.pending !== found || !savedMarks.running) return;
+  if (savedMarksSelectionOverlaps(found.range)) {
+    savedMarks.pending = null;
+    return;
+  }
+  const token = ++savedMarks.showToken;
+  savedMarksDetails().then(details => {
+    if (token !== savedMarks.showToken || savedMarks.pending !== found || !savedMarks.running) return;
+    savedMarks.pending = null;
+    const items = details.get(found.hit.key) || [];
+    if (!items.length || !found.node.isConnected) return;
+    savedMarksRenderCard(found, items);
+  });
+}
+
+const SAVED_MARK_CARD_STYLES = `
+  :host {
+    --card-bg: #0f172a; --card-text: #e2e8f0; --card-muted: #94a3b8; --card-border: #334155;
+    --card-accent: #5eead4; --card-button: rgba(94, 234, 212, 0.12);
+  }
+  :host([data-theme="light"]) {
+    --card-bg: #ffffff; --card-text: #0f172a; --card-muted: #64748b; --card-border: #e2e8f0;
+    --card-accent: #0f766e; --card-button: rgba(15, 118, 110, 0.08);
+  }
+  @media (prefers-color-scheme: light) {
+    :host(:not([data-theme])) {
+      --card-bg: #ffffff; --card-text: #0f172a; --card-muted: #64748b; --card-border: #e2e8f0;
+      --card-accent: #0f766e; --card-button: rgba(15, 118, 110, 0.08);
+    }
+  }
+  .card {
+    position: fixed; box-sizing: border-box; min-width: 220px; max-width: min(360px, calc(100vw - 16px));
+    padding: 10px 12px; border-radius: 12px; background: var(--card-bg); color: var(--card-text);
+    border: 1px solid var(--card-border); box-shadow: 0 10px 30px rgba(0, 0, 0, 0.25);
+    font: 13px/1.45 'Google Sans', 'Segoe UI', system-ui, sans-serif; text-align: left;
+    pointer-events: auto; animation: saved-card-in 120ms ease-out;
+  }
+  .head { display: flex; align-items: baseline; gap: 10px; margin-bottom: 4px; }
+  .word { font-weight: 600; font-size: 14px; overflow-wrap: anywhere; }
+  .tag { margin-left: auto; font-size: 11px; color: var(--card-accent); white-space: nowrap; }
+  .meaning + .meaning { margin-top: 8px; padding-top: 8px; border-top: 1px solid var(--card-border); }
+  .meta { font-size: 11px; color: var(--card-muted); }
+  .definition {
+    margin-top: 2px; white-space: pre-line; overflow-wrap: anywhere; overflow: hidden;
+    display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 5; line-clamp: 5;
+  }
+  .more { margin-top: 6px; font-size: 11px; color: var(--card-muted); }
+  .actions { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px; }
+  button {
+    font: inherit; font-size: 12px; color: var(--card-text); background: var(--card-button);
+    border: 1px solid var(--card-border); border-radius: 6px; padding: 4px 8px; cursor: pointer;
+  }
+  button:hover { border-color: var(--card-accent); }
+  button:focus-visible { outline: 2px solid var(--card-accent); outline-offset: 2px; }
+  @keyframes saved-card-in { from { opacity: 0; transform: translateY(2px); } }
+  @media (prefers-reduced-motion: reduce) { .card { animation: none; } }
+`;
+
+function savedMarksRenderCard(found, items) {
+  savedMarksHideCard();
+  ensurePopupFontsInjected();
+  const host = document.createElement('div');
+  host.setAttribute('data-ai-saved-word-card', '');
+  host.style.all = 'initial';
+  host.style.position = 'fixed';
+  host.style.top = '0';
+  host.style.left = '0';
+  host.style.width = '0';
+  host.style.height = '0';
+  host.style.zIndex = String(baseZIndex + 900);
+  applyThemeToPopupContainer(host, currentUiTheme);
+  const shadow = host.attachShadow({ mode: 'open' });
+  const style = document.createElement('style');
+  style.textContent = SAVED_MARK_CARD_STYLES;
+  const card = document.createElement('div');
+  card.className = 'card';
+  card.setAttribute('role', 'tooltip');
+
+  // Stored text is untrusted: every piece goes in as text, never HTML.
+  const head = document.createElement('div');
+  head.className = 'head';
+  const word = document.createElement('span');
+  word.className = 'word';
+  word.textContent = items[0].word;
+  const tag = document.createElement('span');
+  tag.className = 'tag';
+  tag.textContent = items.length > 1 ? `Saved · ${items.length} meanings` : 'Saved';
+  head.append(word, tag);
+  card.appendChild(head);
+  items.slice(0, SAVED_MARK_CARD_MEANINGS).forEach(item => {
+    const meaning = document.createElement('div');
+    meaning.className = 'meaning';
+    const meta = document.createElement('div');
+    meta.className = 'meta';
+    meta.textContent = `${item.listName} · ${savedRelativeTime(item.timestamp)}`;
+    const definition = document.createElement('div');
+    definition.className = 'definition';
+    definition.textContent = savedMarkPlainText(item.definition);
+    meaning.append(meta, definition);
+    card.appendChild(meaning);
+  });
+  const hidden = items.length - SAVED_MARK_CARD_MEANINGS;
+  if (hidden > 0) {
+    const more = document.createElement('div');
+    more.className = 'more';
+    more.textContent = `${hidden} more ${hidden === 1 ? 'meaning' : 'meanings'} in Saved Words`;
+    card.appendChild(more);
+  }
+  const actions = document.createElement('div');
+  actions.className = 'actions';
+  const button = (label, handler) => {
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.textContent = label;
+    btn.addEventListener('click', (event) => {
+      event.stopPropagation();
+      handler();
+    });
+    actions.appendChild(btn);
+  };
+  button('Explain again', () => savedMarksExplain(found));
+  button('Saved Words', () => {
+    savedMarksHideCard();
+    try {
+      chrome.runtime.sendMessage({ type: 'openOptionsTab', tab: 'history-content' }, () => { void chrome.runtime.lastError; });
+    } catch (e) {
+      // The extension was reloaded; this old script can no longer reach it.
+    }
+  });
+  card.appendChild(actions);
+  shadow.append(style, card);
+  document.documentElement.appendChild(host);
+  savedMarks.card = { host, node: found.node, hit: found.hit };
+
+  // Below the word, or above it when there is no room below.
+  const rect = found.range.getBoundingClientRect();
+  const box = card.getBoundingClientRect();
+  const margin = 8;
+  const gap = 6;
+  const left = Math.max(margin, Math.min(rect.left, window.innerWidth - box.width - margin));
+  let top = rect.bottom + gap;
+  if (top + box.height > window.innerHeight - margin && rect.top - gap - box.height >= margin) {
+    top = rect.top - gap - box.height;
+  }
+  card.style.left = `${left}px`;
+  card.style.top = `${Math.max(margin, top)}px`;
+}
+
+// Explain again: the regular popup for the word as written on the page,
+// with its sentence as context, as if it had been selected.
+function savedMarksExplain(found) {
+  savedMarksHideCard();
+  const { node, hit } = found;
+  if (!node.isConnected || hit.end > node.length) return;
+  const range = document.createRange();
+  range.setStart(node, hit.start);
+  range.setEnd(node, hit.end);
+  const text = range.toString().trim();
+  if (!text) return;
+  const context = extractImplicitContext({ rangeCount: 1, getRangeAt: () => range }, text);
+  initiatePopupSequence(range.getBoundingClientRect(), text, undefined, context);
+}
+
+chrome.storage.sync.get({ markSavedWordsOnPages: false }, (data) => {
+  savedMarks.setting = !!(data && data.markSavedWordsOnPages);
+  savedMarksSync();
+});
+
+chrome.storage.onChanged.addListener((changes, area) => {
+  if (area === 'sync' && changes.markSavedWordsOnPages) {
+    savedMarks.setting = !!changes.markSavedWordsOnPages.newValue;
+    savedMarksSync();
+  }
+  if (area !== 'local') return;
+  if (changes.savedWordIndex) {
+    savedMarks.indexVersion++;
+    if (savedMarks.setting || savedMarks.words !== null) savedMarksApplyIndex(changes.savedWordIndex.newValue);
+  }
+  if (changes.history || changes.wordLists) savedMarks.details = null;
+});
+
+document.addEventListener('visibilitychange', () => {
+  if (document.visibilityState === 'hidden') {
+    savedMarksHideCard();
+    savedMarksCancelShow();
+  } else if (!savedMarks.running) {
+    savedMarksSync();
+  } else {
+    savedMarksEnsureRegistered();
+    if (savedMarks.flushOnVisible) {
+      savedMarks.flushOnVisible = false;
+      savedMarksFlushMutations();
+    }
+  }
+});
+document.addEventListener('pointermove', savedMarksOnPointerMove, { capture: true, passive: true });
+document.documentElement.addEventListener('pointerleave', () => {
+  savedMarksCancelShow();
+  savedMarksScheduleHide();
+});
+document.addEventListener('pointerdown', (event) => {
+  savedMarksCancelShow();
+  if (savedMarks.card && !event.composedPath().includes(savedMarks.card.host)) savedMarksHideCard();
+}, true);
+window.addEventListener('scroll', () => {
+  savedMarksCancelShow();
+  savedMarksHideCard();
+}, { capture: true, passive: true });
+window.addEventListener('blur', () => {
+  savedMarksCancelShow();
+  savedMarksHideCard();
+});
+document.addEventListener('keydown', (event) => {
+  if (event.key === 'Escape') {
+    savedMarksCancelShow();
+    savedMarksHideCard();
+  }
+}, true);
 
 // Hotkey commands reach every frame. Only the focused frame acts, with the
 // top frame as the fallback when no frame has focus. Google's editors keep

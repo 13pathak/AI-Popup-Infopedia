@@ -196,6 +196,7 @@ document.addEventListener('DOMContentLoaded', () => {
   loadFollowupSettings(); // Load follow-up custom message
   loadImplicitContextSetting(); // Load implicit context toggle
   loadWordCursorSetting();
+  loadMarkSavedWordsSetting();
   loadHallucinationGuardSettings(); // Load Hallucination Guard settings
   loadSearchApiSettings(); // Load Search API settings
   loadUsageDashboard(); // Load usage & token tracking dashboard (Issue #28)
@@ -274,6 +275,9 @@ document.addEventListener('DOMContentLoaded', () => {
   });
   safeAddListener('word-cursor-fullscreen', 'change', (e) => {
     chrome.storage.sync.set({ wordCursorInFullscreen: e.target.checked }, () => showSaved(e.target));
+  });
+  safeAddListener('mark-saved-words', 'change', (e) => {
+    chrome.storage.sync.set({ markSavedWordsOnPages: e.target.checked }, () => showSaved(e.target));
   });
   safeAddListener('clear-usage-btn', 'click', clearUsageData);
   safeAddListener('show-user-questions-checkbox', 'change', (e) => {
@@ -2082,6 +2086,14 @@ function loadWordCursorSetting() {
   chrome.storage.sync.get({ wordCursorInFullscreen: false }, (data) => {
     const toggle = document.getElementById('word-cursor-fullscreen');
     if (toggle) toggle.checked = data.wordCursorInFullscreen === true;
+  });
+}
+
+// Off unless the user turns it on: marks change how every page looks.
+function loadMarkSavedWordsSetting() {
+  chrome.storage.sync.get({ markSavedWordsOnPages: false }, (data) => {
+    const toggle = document.getElementById('mark-saved-words');
+    if (toggle) toggle.checked = data.markSavedWordsOnPages === true;
   });
 }
 
@@ -4201,7 +4213,7 @@ function restoreBackup() {
             'enableModelFallback', 'enableImplicitContext',
             'ttsSettings', 'ankiSettings', 'backupReminderFrequency', 'backupSubfolder',
             'backupInclude', 'followupCustomMessage', 'showUserQuestions',
-            'followupChips', 'enableFollowupSuggestions', 'wordCursorInFullscreen',
+            'followupChips', 'enableFollowupSuggestions', 'wordCursorInFullscreen', 'markSavedWordsOnPages',
             'sttEngine', 'sttApiKey', 'sttApiUrl', 'sttModel', 'sttCustomHeaders',
             'sttCustomFormData', 'pdfViewerEnabled', 'uiTheme',
             'customFsrsWeights', 'customFsrsWeightsMeta', 'secretsLocalOnly'
