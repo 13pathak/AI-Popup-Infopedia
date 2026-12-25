@@ -1,0 +1,2 @@
+# Keep PDFs byte-for-byte: Windows line-ending conversion breaks their xref offsets.
+*.pdf binary
